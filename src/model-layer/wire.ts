@@ -220,9 +220,9 @@ export class WireAdapter {
     this.activeHosted(ctx, persistent, event)?.observe(event.data);
   }
 
-  finishHosted(message: { provider: string; api: string; model: string; responseId?: string; stopReason: string },
+  finishHosted(message: { provider: string; api: string; model: string; responseId?: string; stopReason: string; errorMessage?: string },
     ctx: RequestContext, persistent: PersistentState): boolean {
-    return this.activeHosted(ctx, persistent, message)?.finish(message.responseId, message.stopReason) ?? true;
+    return this.activeHosted(ctx, persistent, message)?.finish(message.responseId, message.stopReason, message) ?? true;
   }
 
   reset(): void {
@@ -282,7 +282,7 @@ export class WireAdapter {
     const mode = effectiveMode(persistent, route);
     if (mode !== "experimental") this.resetHosted();
     if (mode === "experimental" && (payload.model !== model.id || payload.previous_response_id != null ||
-      payload.store === true || (payload.include != null && !Array.isArray(payload.include)))) {
+      payload.conversation != null || payload.store !== false || (payload.include != null && !Array.isArray(payload.include)))) {
       this.resetHosted();
       throw new HostedReplayError("the provider payload is not a matching stateless Responses request");
     }

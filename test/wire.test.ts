@@ -144,7 +144,7 @@ test("Pi WS first-turn activation, tool result, renewal, repeated turns and two 
 
 function payload() {
   return {
-    model: openai.id, input: [system, user("request"), update("low")],
+    model: openai.id, store: false, input: [system, user("request"), update("low")],
     tools: [{ type: "function", name: "read" }, { type: "clock" }], reasoning: { effort: "medium", summary: "auto" },
   };
 }

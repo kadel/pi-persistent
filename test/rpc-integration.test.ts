@@ -22,8 +22,10 @@ const physical = "gpt-6.3-astra";
 const virtual = physical + "-persistent";
 type ToolPlan = { name: "bash" | "read" | "codemode" | "create_goal" | "update_goal"; input: Json };
 type OutputPlan = "text" | ToolPlan | ToolPlan[];
-type HostedPlan = "hosted-read" | "hosted-answer" | "hosted-result" | "hosted-next" | "hosted-missing";
-type Plan = OutputPlan | HostedPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | "unavailable" | "truncated" | "too-large";
+type HostedPlan = "hosted-read" | "hosted-answer" | "hosted-result" | "hosted-next" | "hosted-missing" |
+  "hosted-multi" | "hosted-removal" | "hosted-missing-blob";
+type Plan = OutputPlan | HostedPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" |
+  "quota-long-delay" | "unavailable" | "disconnect" | "truncated" | "too-large";
 type Json = Record<string, unknown>;
 interface Body {
   model: string;
@@ -51,12 +53,13 @@ function responseItems(plan: OutputPlan, number: number) {
   }));
 }
 
-function streamResult(response: ServerResponse, plan: OutputPlan, number: number, prefix: Json[] = []) {
+function streamResult(response: ServerResponse, plan: OutputPlan, number: number, prefix: Json[] = [],
+  transformations?: Json[]) {
   const items = responseItems(plan, number);
   if (prefix.length && "arguments" in items[0]) items[0].arguments = '{ "path": "evidence.txt" }';
   const output = [...prefix, ...items];
   const result = {
-    id: `resp_${number}`, model: physical, status: "completed", output,
+    id: `resp_${number}`, model: physical, status: "completed", output, input_transformations: transformations,
     usage: { input_tokens: 11, output_tokens: 5, total_tokens: 16, output_tokens_details: { reasoning_tokens: 2 } },
   };
   const events = [
@@ -101,10 +104,16 @@ class LocalResponses {
       res.end('data: {"type":"response.created","response":{"id":"resp_interrupted"}}\n\n');
       return;
     }
-    if (plan === "quota" || plan === "unavailable") {
-      const code = plan === "quota" ? "rate_limit" : "subscription_sharing_user_unavailable";
-      res.writeHead(plan === "quota" ? 429 : 503, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { code, message: plan === "quota" ? "Rate limit exceeded" : code } }));
+    if (plan === "disconnect") {
+      res.destroy();
+      return;
+    }
+    if (plan === "quota" || plan === "quota-long-delay" || plan === "unavailable") {
+      const quota = plan !== "unavailable";
+      const code = quota ? "rate_limit" : "subscription_sharing_user_unavailable";
+      res.writeHead(quota ? 429 : 503, { "content-type": "application/json",
+        ...(plan === "quota-long-delay" ? { "retry-after": "120" } : {}) });
+      res.end(JSON.stringify({ error: { code, message: quota ? "Rate limit exceeded" : code } }));
       return;
     }
     if (plan === "too-large") {
@@ -124,9 +133,11 @@ class LocalResponses {
     const read: ToolPlan = { name: "read", input: { path: "evidence.txt" } };
     if (plan === "read") return streamResult(res, read, n);
     if (plan === "hosted-read" || plan === "hosted-answer" || plan === "hosted-next" ||
-      plan === "hosted-result" || plan === "hosted-missing") {
+      plan === "hosted-result" || plan === "hosted-missing" || plan === "hosted-multi" ||
+      plan === "hosted-removal" || plan === "hosted-missing-blob") {
       const timing: Json[] = [{ type: "current_time_reminder", id: `ctr_${n}`, current_time: "2099-01-01T00:00:00Z" }];
-      if (plan === "hosted-read" || plan === "hosted-answer" || plan === "hosted-next") {
+      if (plan === "hosted-read" || plan === "hosted-answer" || plan === "hosted-next" ||
+        plan === "hosted-multi" || plan === "hosted-missing-blob") {
         timing.unshift({ type: "reasoning_deadline", id: `rd_${n}`,
           deadline: plan === "hosted-next" ? "2099-01-02T00:05:00Z" : "2099-01-02T00:00:00Z",
           reason: plan === "hosted-next" ? "turn_start" : "activated" });
@@ -134,7 +145,15 @@ class LocalResponses {
       if (plan === "hosted-read") timing.push(
         { type: "clock_call", id: `cc_${n}`, call_id: `clock_${n}` },
         { type: "clock_call_output", id: `cco_${n}`, call_id: `clock_${n}`, output: "2099-01-01T00:01:00Z" });
-      return streamResult(res, plan === "hosted-result" || plan === "hosted-answer" ? "text" : read, n, timing);
+      if (plan === "hosted-read" || plan === "hosted-multi" || plan === "hosted-missing-blob") {
+        timing.push({ type: "reasoning", id: `rs_${n}`, summary: [{ type: "summary_text", text: "Read the fixture." }],
+          ...(plan !== "hosted-missing-blob" ? { encrypted_content: "opaque-local-fixture" } : {}) });
+      }
+      const transformations = plan === "hosted-removal" ?
+        [{ type: "reasoning", action: "removed", reason: "prefix_mismatch", id: "rs_1" }] : undefined;
+      const output = plan === "hosted-result" || plan === "hosted-answer" ? "text" :
+        plan === "hosted-multi" ? [read, read] : read;
+      return streamResult(res, output, n, timing, transformations);
     }
     if (plan === "complete") return streamResult(res, { name: "update_goal", input: { status: "complete" } }, n);
     if (plan === "text" || typeof plan === "object") return streamResult(res, plan, n);
@@ -391,7 +410,8 @@ test("Pi --list-models rejects an invalid sibling model and shows stock limits o
 });
 
 type Observer = "start" | "settled" | "context" | "lifecycle" | "persistence" | "hud" | "retry" | "steer" |
-  "passive" | "passive-settled" | "strip" | "review-steer" | "review-followUp" | "force-warm" | "rewrite-model" | "thinking-off" | "redact-hosted";
+  "passive" | "passive-settled" | "strip" | "review-steer" | "review-followUp" | "force-warm" | "rewrite-model" | "thinking-off" | "redact-hosted" |
+  "omit-store" | "add-conversation" | "add-previous-response" | "append-foreign-timing" | "replace-tool-result" | "provider-retry";
 
 function observer(root: string, point: Observer) {
   const file = path.join(root, "observer.ts");
@@ -427,6 +447,16 @@ import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-work
         message.role === "assistant" ? { ...message, content: message.content.map(block =>
           block.type === "text" ? { ...block, text: "redacted by context hook" } : block) } : message) }));
       if (point === "rewrite-model") pi.on("before_provider_request", ({ payload }) => ({ ...payload, model: "wrong-model" }));
+      if (point === "omit-store") pi.on("before_provider_request", ({ payload: { store, ...rest } }) => rest);
+      if (point === "add-conversation") pi.on("before_provider_request", ({ payload }) => ({ ...payload, conversation: "conv_foreign" }));
+      if (point === "add-previous-response") pi.on("before_provider_request", ({ payload }) => ({ ...payload, previous_response_id: "resp_foreign" }));
+      if (point === "append-foreign-timing" || point === "replace-tool-result") pi.on("before_provider_request", ({ payload }) => {
+        if (!payload.input.some(item => item.type === "function_call_output")) return;
+        const input = point === "append-foreign-timing"
+          ? [...payload.input, { type: "reasoning_deadline", id: "rd_foreign", deadline: "2099-01-03T00:00:00Z", reason: "activated" }]
+          : payload.input.map(item => item.type === "function_call_output" ? { ...item, call_id: "call_foreign" } : item);
+        return { ...payload, input };
+      });
       if (point === "hud") {
         pi.registerVirtualModel({ provider: "openai", id: "foreign-router", name: "Test router", contextWindow: 1000000,
           route: (_, ctx) => ({ model: ctx.modelRegistry.find("openai", "routed-small"), thinkingLevel: "off" }) });
@@ -480,7 +510,9 @@ import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-work
 function extensionArgs(root: string, point?: Observer | "codemode") {
   if (!point || point === "codemode") return candidate;
   const companion = ["-e", observer(root, point)];
-  return point.startsWith("review-") || point === "rewrite-model" ? [...companion, ...candidate] : [...candidate, ...companion];
+  const first = point.startsWith("review-") || ["rewrite-model", "omit-store", "add-conversation", "add-previous-response",
+    "append-foreign-timing", "replace-tool-result"].includes(point);
+  return first ? [...companion, ...candidate] : [...candidate, ...companion];
 }
 
 function directOptions(root: string, baseUrl: string, extra?: Observer | "codemode") {
@@ -493,7 +525,8 @@ function directOptions(root: string, baseUrl: string, extra?: Observer | "codemo
     } } },
     { ...base, models: [{ id: physical, type: "text", contextWindow: 1000000 }] },
   ));
-  const settings: Json = { retry: { enabled: extra === "retry" }, cacheWarming: extra === "force-warm" ? "streaming" : "off" };
+  const retry = extra === "provider-retry" ? { enabled: true, provider: { maxRetries: 1 } } : { enabled: extra === "retry" };
+  const settings: Json = { retry, cacheWarming: extra === "force-warm" ? "streaming" : "off" };
   if (extra === "force-warm") {
     // A merged project setting must not masquerade as disabling Pi's global warmer.
     const project = path.join(root, "workspace", ".pi");
@@ -798,7 +831,10 @@ test("Pi RPC thinking off still requests encrypted reasoning and replays the ori
   const [activated] = deadlines(afterRead);
   assert.deepEqual(activated, { type: "reasoning_deadline", id: "rd_1", reason: "activated", deadline: "2099-01-02T00:00:00Z" });
   assert.deepEqual(afterRead.input.slice(afterRead.input.indexOf(activated)).map(item => item.type),
-    ["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output", "function_call", "function_call_output"]);
+    ["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output", "reasoning", "function_call", "function_call_output"]);
+  assert.deepEqual(afterRead.input.find(item => item.type === "reasoning"), {
+    type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "Read the fixture." }], encrypted_content: "opaque-local-fixture",
+  });
   assert.match(lastOutput(afterRead), /hosted synthetic evidence/);
   // Pi executes the parsed JSON object but sends the provider's original argument string on replay.
   assert.equal(afterRead.input.find(item => item.type === "function_call")?.arguments, '{ "path": "evidence.txt" }');
@@ -853,6 +889,45 @@ test("Pi RPC sends no hosted request when an earlier hook changed the payload mo
   const [ordinary] = await rpc.run("ordinary request", ["text"]);
   assert.equal(ordinary.model, "wrong-model");
 });
+
+for (const hook of ["omit-store", "add-conversation", "add-previous-response"] as const) {
+  test(`Pi RPC rejects ${hook} only for hosted stateless admission`, async t => {
+    const rpc = await fixture(t, true, hook);
+    await rpc.command("/persist on");
+    await rpc.command("/persist wire experimental");
+    assert.equal((await rpc.run("hosted request", [])).length, 0);
+    rpc.expectError(/not a matching stateless Responses request/);
+    assert.equal(rpc.settlements.at(-1)?.aborted, true);
+    await rpc.command("/persist off");
+    assert.equal((await rpc.run("ordinary request", ["text"])).length, 1);
+  });
+}
+
+for (const [hook, error] of [["append-foreign-timing", /foreign hosted timing/],
+  ["replace-tool-result", /does not match a previous tool call/]] as const) {
+  test(`Pi RPC rejects ${hook} in a hosted tool continuation`, async t => {
+    const rpc = await fixture(t, true, hook);
+    await rpc.command("/persist on");
+    await rpc.command("/persist wire experimental");
+    writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+    assert.equal((await rpc.run("read the fixture", ["hosted-read"])).length, 1);
+    rpc.expectError(error);
+    assert.equal(rpc.settlements.at(-1)?.aborted, true);
+  });
+}
+
+for (const [plan, attempts] of [["hosted-missing-blob", ["hosted-missing-blob"]],
+  ["hosted-removal", ["hosted-read", "hosted-removal"]]] as const) {
+  test(`Pi RPC rejects reasoning history after ${plan}`, async t => {
+    const rpc = await fixture(t, true);
+    await rpc.command("/persist on");
+    await rpc.command("/persist wire experimental");
+    writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+    assert.equal((await rpc.run("read the fixture", [...attempts])).length, attempts.length);
+    rpc.expectError(/did not provide compatible timing/);
+    assert.equal(rpc.settlements.at(-1)?.aborted, true);
+  });
+}
 
 test("Pi RPC sends no tool continuation when the server omitted the deadline", async t => {
   const rpc = await fixture(t, true);
@@ -1039,6 +1114,66 @@ test("RPC Pi finishes its default native retry before settlement without competi
   assert.equal(rpc.state.goal?.quotaWaits, 0);
   assert.equal(rpc.state.goal?.nextRetryAt, null);
   assert.ok(!(await rpc.entries()).some(e => e.customType === STATE_TYPE && JSON.stringify(e.data).includes("usage_limited")));
+});
+
+test("Pi RPC natively retries pre-stream HTTP 503 at hosted activation and tool continuation", async t => {
+  const rpc = await fixture(t, true, "retry");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+  const requests = await rpc.run("read the fixture twice", ["unavailable", "hosted-multi", "unavailable", "hosted-result"]);
+  assert.equal(requests.length, 4);
+  const [activation, retriedActivation, continuation, retriedContinuation] = requests;
+  assert.deepEqual(retriedActivation, activation);
+  assert.deepEqual(retriedContinuation, continuation);
+  assert.deepEqual(continuation.input.filter(item => item.type === "reasoning_deadline").map(item => item.id), ["rd_2"]);
+  const calls = continuation.input.filter(item => item.type === "function_call");
+  const results = continuation.input.filter(item => item.type === "function_call_output");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(results.map(item => item.call_id), calls.map(item => item.call_id));
+  assert.equal(rpc.events.filter(event => event.type === "auto_retry_start").length, 2);
+  assert.equal(rpc.events.filter(event => event.type === "auto_retry_end").at(-1)?.success, true);
+  assert.equal(rpc.settlements.length, 1);
+  assert.equal(rpc.settlements[0].aborted, false);
+});
+
+test("Pi RPC retries hosted activation outside the provider after a 429 retry-delay cap", { timeout: 15000 }, async t => {
+  const rpc = await fixture(t, true, "provider-retry");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  const requests = await rpc.run("start a hosted turn", ["quota-long-delay", "hosted-answer"]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+  const retries = rpc.events.filter(event => event.type === "auto_retry_start");
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0].errorMessage, "Server requested 120s retry delay (max: 60s). 429 Rate limit exceeded");
+  assert.equal(rpc.events.find(event => event.type === "auto_retry_end")?.success, true);
+  assert.equal(rpc.settlements[0].aborted, false);
+});
+
+test("Pi RPC fails closed after a hosted provider retry disconnects without an HTTP response", async t => {
+  const rpc = await fixture(t, true, "provider-retry");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  const requests = await rpc.run("start a hosted turn", ["unavailable", "disconnect"]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], requests[0]);
+  const retries = rpc.events.filter(event => event.type === "auto_retry_start");
+  assert.equal(retries.length, 1);
+  assert.match(String(retries[0].errorMessage), /connection error/i);
+  rpc.expectError(/did not provide compatible timing/);
+  assert.equal(rpc.settlements[0].aborted, true);
+});
+
+test("Pi RPC does not retry a hosted continuation on the wire after partial SSE", async t => {
+  const rpc = await fixture(t, true, "retry");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+  assert.equal((await rpc.run("read the fixture", ["hosted-read", "truncated"])).length, 2);
+  assert.equal(rpc.events.filter(event => event.type === "auto_retry_start").length, 1);
+  rpc.expectError(/did not provide compatible timing/);
+  assert.equal(rpc.settlements.at(-1)?.aborted, true);
 });
 
 const blockPlan: ToolPlan = { name: "update_goal", input: { status: "blocked", reason: "Missing dataset permission" } };

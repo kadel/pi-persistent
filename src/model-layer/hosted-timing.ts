@@ -10,7 +10,9 @@ interface Prefix { count: number; digest: string }
 interface Capture {
   prefix: Prefix;
   expect: ExpectDeadline;
-  httpOK: boolean;
+  replay: ReplayItem[];
+  httpStatus?: number;
+  streamStarted?: boolean;
   responseId?: string;
   done: Map<number, Output>;
   output?: Output[];
@@ -19,8 +21,9 @@ interface ReplayItem { index: number; item: Item; replaces: boolean }
 
 const timingTypes = new Set(["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"]);
 const anchorTypes = new Set(["reasoning", "message", "function_call", "custom_tool_call"]);
-const historyTypes = new Set(["reasoning", "function_call", "function_call_output", "custom_tool_call",
-  "custom_tool_call_output", "item_reference", ...timingTypes]);
+const toolResultTypes = new Set(["function_call_output", "custom_tool_call_output"]);
+const historyTypes = new Set(["reasoning", "function_call", "custom_tool_call", "item_reference",
+  ...toolResultTypes, ...timingTypes]);
 
 export class HostedReplayError extends Error {
   constructor(reason: string) {
@@ -33,12 +36,38 @@ function outputItem(value: unknown): Output | undefined {
   const { id, type } = value;
   const timing = timingTypes.has(type);
   if (!timing && !anchorTypes.has(type)) return;
-  if (type === "current_time_reminder" && !validTime(value.current_time)) return;
-  if (type === "clock_call" || type === "clock_call_output") {
-    if (typeof value.call_id !== "string" || !value.call_id) return;
-    if (type === "clock_call_output" && !validTime(value.output)) return;
-  }
   return { item: structuredClone({ ...value, id, type }), timing };
+}
+
+function hasEncryptedContent(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function reconcileOutput(done: Output, terminal: Output): Output | undefined {
+  if (!matches(terminal.item, done.item)) return;
+  if (done.timing) {
+    // A timing observation can fill missing fields, but cannot revise a field already observed.
+    for (const [key, value] of Object.entries(done.item)) {
+      if (Object.hasOwn(terminal.item, key) && !isDeepStrictEqual(value, terminal.item[key])) return;
+    }
+    return { item: { ...done.item, ...terminal.item }, timing: true };
+  }
+  if (done.item.type === "reasoning") {
+    // Pi keeps the done item as its signature and only backfills missing encrypted content.
+    const blob = terminal.item.encrypted_content;
+    if (!done.item.encrypted_content && hasEncryptedContent(blob)) {
+      return { item: { ...done.item, encrypted_content: blob }, timing: false };
+    }
+    if (hasEncryptedContent(blob) && done.item.encrypted_content !== blob) return;
+    return done;
+  }
+  return terminal;
+}
+
+function hasIncompatibleReasoningRemoval(transformations: unknown): boolean {
+  // Match Pi's parser: the normal turn_boundary removal is not a replay mismatch.
+  return Array.isArray(transformations) && transformations.some(item => isRecord(item) &&
+    item.type === "reasoning" && item.action === "removed" && item.reason !== "turn_boundary");
 }
 
 function validTime(value: unknown): value is string {
@@ -93,18 +122,30 @@ function deadlineInstant(value: unknown): bigint | undefined {
   return BigInt(ms) * 1_000_000n + BigInt((iso[2] ?? "").padEnd(9, "0"));
 }
 
-function validClockPairs(output: Output[]): boolean {
-  const calls = new Map<unknown, boolean>();
+function validOutput(output: Output[]): boolean {
+  const clocks = new Map<unknown, boolean>();
   for (const { item } of output) {
+    if (item.type === "reasoning" && !hasEncryptedContent(item.encrypted_content)) return false;
+    if (item.type === "current_time_reminder" && !validTime(item.current_time)) return false;
     if (item.type === "clock_call") {
-      if (calls.has(item.call_id)) return false;
-      calls.set(item.call_id, false);
+      if (typeof item.call_id !== "string" || !item.call_id || clocks.has(item.call_id)) return false;
+      clocks.set(item.call_id, false);
     } else if (item.type === "clock_call_output") {
-      if (calls.get(item.call_id) !== false) return false;
-      calls.set(item.call_id, true);
+      if (clocks.get(item.call_id) !== false || !validTime(item.output)) return false;
+      clocks.set(item.call_id, true);
     }
   }
-  return [...calls.values()].every(Boolean);
+  return [...clocks.values()].every(Boolean);
+}
+
+function expectedToolResults(output: Output[]): Map<string, string> | undefined {
+  const expected = new Map<string, string>();
+  for (const { item } of output) {
+    if (item.type !== "function_call" && item.type !== "custom_tool_call") continue;
+    if (typeof item.call_id !== "string" || !item.call_id || expected.has(item.call_id)) return;
+    expected.set(item.call_id, `${item.type}_output`);
+  }
+  return expected;
 }
 
 /** Retain original server output in memory for an append-only hosted wire prefix. */
@@ -125,6 +166,7 @@ export class HostedTiming {
     if (this.capture) this.reject("overlapping provider requests cannot be correlated");
     if (this.failed) this.reject("a previous response did not provide compatible timing and completed history");
     const previous = this.previous;
+    const additions: ReplayItem[] = [];
     let expect: ExpectDeadline = "activated";
     if (!previous) {
       if (hasRetainedHistory || !input.some(isUser) || input.some(item => isRecord(item) &&
@@ -135,7 +177,6 @@ export class HostedTiming {
       const { count, digest } = previous.prefix;
       if (anchorDigest(input.slice(0, count)) !== digest) this.reject("the retained request prefix changed");
       let cursor = count;
-      const additions: ReplayItem[] = [];
       for (const { item, timing } of previous.output) {
         if (!timing) {
           const retained = input[cursor];
@@ -145,22 +186,36 @@ export class HostedTiming {
         additions.push({ index: cursor, item, replaces: !timing });
         if (!timing) cursor++;
       }
-      const newTurn = previous.finalAnswer && input.slice(cursor).some(isUser);
+      const results = expectedToolResults(previous.output);
+      if (!results) this.reject("the previous response has invalid or duplicate tool call IDs");
+      let userAppended = false;
+      for (const item of input.slice(cursor)) {
+        if (!isRecord(item)) continue;
+        userAppended ||= isUser(item);
+        if (timingTypes.has(String(item.type))) this.reject("the appended request contains foreign hosted timing");
+        if (!toolResultTypes.has(String(item.type))) continue;
+        if (userAppended || typeof item.call_id !== "string" || results.get(item.call_id) !== item.type) {
+          this.reject("an appended tool result does not match a previous tool call");
+        }
+        results.delete(item.call_id);
+      }
+      if (results.size) this.reject("an expected tool result is missing");
+      const newTurn = previous.finalAnswer && userAppended;
       if (!newTurn && this.deadline! <= BigInt(now) * 1_000_000n) this.reject("the original server deadline expired");
       expect = newTurn ? "turn_start" : "unchanged";
-      this.replay.push(...additions);
     }
+    const replay = [...this.replay, ...additions];
     const ids = new Map<unknown, number>();
     for (const item of input) if (isRecord(item)) ids.set(item.id, (ids.get(item.id) ?? 0) + 1);
-    for (const { item, replaces } of this.replay) {
+    for (const { item, replaces } of replay) {
       if ((ids.get(item.id) ?? 0) !== Number(replaces)) this.reject("the replay would duplicate a server item ID");
       if (!replaces) ids.set(item.id, 1);
     }
-    this.capture = { prefix: { count: input.length, digest: anchorDigest(input) }, expect, httpOK: false, done: new Map() };
-    if (!this.replay.length) return input;
+    this.capture = { prefix: { count: input.length, digest: anchorDigest(input) }, expect, replay, done: new Map() };
+    if (!replay.length) return input;
     const result: unknown[] = [];
     let cursor = 0;
-    for (const { index, item, replaces } of this.replay) {
+    for (const { index, item, replaces } of replay) {
       while (cursor < index) result.push(input[cursor++]);
       // Later payload handlers must not be able to mutate the retained originals.
       result.push(structuredClone(item));
@@ -171,12 +226,20 @@ export class HostedTiming {
   }
 
   response(status: number): void {
-    if (this.capture) this.capture.httpOK = status >= 200 && status < 300;
+    const c = this.capture;
+    if (!c) return;
+    if (c.streamStarted) this.failed = true;
+    c.httpStatus = status;
+    c.streamStarted = status >= 200 && status < 300;
   }
 
   observe(data: unknown): void {
     const c = this.capture;
-    if (!c?.httpOK || this.failed || !isRecord(data)) return;
+    if (!c || this.failed) return;
+    if (!c.streamStarted || !isRecord(data)) {
+      this.failed = true;
+      return;
+    }
     const response = isRecord(data.response) ? data.response : undefined;
     if (data.response_id !== undefined && c.responseId && data.response_id !== c.responseId) return;
     if (data.type === "response.created") {
@@ -191,7 +254,8 @@ export class HostedTiming {
         this.failed = true;
       } else c.done.set(index, item);
     } else if (data.type === "response.completed") {
-      if (c.output || response?.id !== c.responseId || response.status !== "completed" || !Array.isArray(response.output)) {
+      if (c.output || response?.id !== c.responseId || response.status !== "completed" || !Array.isArray(response.output) ||
+        hasIncompatibleReasoningRemoval(response.input_transformations)) {
         this.failed = true;
         return;
       }
@@ -199,9 +263,10 @@ export class HostedTiming {
       // When item.done exposes additional indexes, merge by position, never by item order of arrival.
       const items = new Map(c.done);
       for (const [index, value] of response.output.entries()) {
-        const item = outputItem(value);
+        const terminal = outputItem(value);
         const done = items.get(index);
-        if (!item || (done && !matches(item.item, done.item))) {
+        const item = done && terminal ? reconcileOutput(done, terminal) : terminal;
+        if (!item) {
           this.failed = true;
           return;
         }
@@ -214,10 +279,21 @@ export class HostedTiming {
     }
   }
 
-  finish(responseId: string | undefined, stopReason: string): boolean {
+  finish(responseId: string | undefined, stopReason: string,
+    transport?: { provider: string; errorMessage?: string }): boolean {
     const c = this.capture;
     this.capture = undefined;
     if (!c) return true;
+    const status = c.httpStatus;
+    const provider = transport?.provider === "openai" ? "OpenAI" : transport?.provider;
+    // Pi can retry internally before message_end. A delay capped before the next attempt
+    // wraps the SDK error without a provider prefix, but the SDK message still starts with its HTTP status.
+    if (!this.failed && !c.streamStarted && responseId === undefined && stopReason === "error" &&
+      status !== undefined && Number.isInteger(status) && status >= 300 && status <= 599) {
+      const error = transport?.errorMessage ?? "";
+      const cappedStatus = /^Server requested [1-9]\d*s retry delay \(max: [1-9]\d*s\)\. (\d{3}) /.exec(error)?.[1];
+      if (error.startsWith(`${provider} API error (${status}): `) || cappedStatus === String(status)) return true;
+    }
     const output = c.output;
     if (this.failed || !output?.some(item => !item.timing) || responseId !== c.responseId ||
       (stopReason !== "stop" && stopReason !== "toolUse")) {
@@ -226,7 +302,7 @@ export class HostedTiming {
     }
     const deadlines = output.map(({ item }) => item).filter(item => item.type === "reasoning_deadline");
     const deadline = deadlineInstant(deadlines[0]?.deadline);
-    if (!validClockPairs(output) || new Set(output.map(({ item }) => item.id)).size !== output.length ||
+    if (!validOutput(output) || new Set(output.map(({ item }) => item.id)).size !== output.length ||
       (c.expect === "unchanged" ? deadlines.length !== 0 : deadlines.length !== 1 ||
         deadlines[0].reason !== c.expect || deadline === undefined ||
         (this.deadline !== undefined && deadline <= this.deadline))) {
@@ -234,6 +310,7 @@ export class HostedTiming {
       return false;
     }
     if (deadline !== undefined) this.deadline = deadline;
+    this.replay = c.replay;
     this.previous = { prefix: c.prefix, output, finalAnswer: stopReason === "stop" };
     return true;
   }
