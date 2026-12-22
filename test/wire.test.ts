@@ -181,8 +181,9 @@ test("API-key route uses updates or deduplicated hosted clock, never mixes proto
   wire.response(400);
   assert.equal(wire.lastRequestMeta?.httpStatus, 400);
   state.persistent.fallbackWireMode = "experimental";
-  const fallback = wire.prepare(payload(), ctx(openai), state.persistent)!;
+  const fallback = wire.prepare({ ...payload(), include: ["message.output_text.logprobs"] }, ctx(openai), state.persistent)!;
   assert.deepEqual(updates(fallback), []);
+  assert.deepEqual(fallback.include, ["message.output_text.logprobs", "reasoning.encrypted_content"]);
   assert.deepEqual(fallback.reasoning, { experimental: { persistent: { deadline: "24h" } }, summary: "auto" });
   assert.deepEqual(fallback.tools, payload().tools);
   assert.equal(wire.lastRequestMeta?.wireModeUsed, "experimental");
@@ -264,22 +265,51 @@ test("experimental → off at high → low rebuilds ordinary effort history and 
   assert.equal(third.input.filter(item => isRecord(item) && String(item.content).includes("Persistent mode is off")).length, 1);
 });
 
-test("ordinary effort updates before experimental activation keep the deactivation anchored", () => {
+test("experimental activation without the original deadline is rejected in retained history", () => {
   const wire = new WireAdapter();
   const state = new SessionState();
   state.setPersistent("manual");
   state.persistent.wireMode = "experimental";
   const messages = [system, user("prior"), response("msg_prior"), user("activate")];
-  const first = wire.prepare(apiKeyPrompt(messages, "high"), ctx(openai), state.persistent);
-  assert.ok(first);
-  state.setPersistent(null);
-  messages.push(response("msg_middle"), user("deactivate"));
-  const off = wire.prepare(apiKeyPrompt(messages, "low"), ctx(openai), state.persistent);
-  assert.ok(off, "historical updates must not invalidate the activation anchor");
-  assert.deepEqual(off.input.filter(item => !isRecord(item) || item.type !== "configuration_update")
-    .slice(0, first.input.length), first.input);
-  assert.deepEqual(updates(off), [update("high"), update("high"), update("low")]);
-  assert.match(JSON.stringify(off.input.at(-1)), /Persistent mode is off/);
+  assert.throws(() => wire.prepare(apiKeyPrompt(messages, "high"), ctx(openai), state.persistent), /original deadline is unavailable/);
+});
+
+test("hosted timing is scoped to the exact provider route, session and active request signal", () => {
+  const state = new SessionState();
+  state.setPersistent("manual");
+  state.persistent.wireMode = "experimental";
+  const context = { ...ctx(openai), signal: new AbortController().signal, sessionManager: {
+    getSessionId: () => "original-session", getBranch: () => [],
+  } as unknown as ExtensionContext["sessionManager"] };
+  const source = { provider: openai.provider, api: openai.api, model: openai.id };
+  const events = [
+    { type: "response.created", response: { id: "resp_fixture" } },
+    { type: "response.completed", response: { id: "resp_fixture", status: "completed", output: [
+      { type: "reasoning_deadline", id: "rd_fixture", reason: "activated", deadline: "2099-01-02T00:00:00Z" },
+      { type: "message", id: "msg_fixture" },
+    ] } },
+  ];
+  const replay = apiKeyPrompt([system, user("request"), response("msg_fixture"), user("next")], "high");
+  for (const changed of [
+    { ...context, ...ctx({ ...openai, baseUrl: "https://other.example.invalid" }) },
+    { ...context, sessionManager: { ...context.sessionManager, getSessionId: () => "other-session" } },
+  ]) {
+    const wire = new WireAdapter();
+    wire.prepare(payload(), context, state.persistent);
+    wire.response(200);
+    for (const data of events) wire.observe({ ...source, type: "provider_stream_event", data }, context, state.persistent);
+    assert.ok(wire.finishHosted({ ...source, responseId: "resp_fixture", stopReason: "stop" }, context, state.persistent));
+    assert.throws(() => wire.prepare(replay, changed, state.persistent), /original deadline is unavailable/);
+  }
+  const wire = new WireAdapter();
+  wire.prepare(payload(), context, state.persistent);
+  wire.response(200);
+  for (const data of events) {
+    const event = { ...source, type: "provider_stream_event" as const, data };
+    wire.observe({ ...event, model: "different-model" }, context, state.persistent);
+    wire.observe(event, { ...context, signal: new AbortController().signal }, state.persistent);
+  }
+  assert.equal(wire.finishHosted({ ...source, responseId: "resp_fixture", stopReason: "stop" }, context, state.persistent), false);
 });
 
 test("ordinary effort maps off to none and honors provider thinking-level overrides", () => {

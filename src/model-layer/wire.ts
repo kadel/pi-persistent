@@ -1,11 +1,13 @@
 import { clampThinkingLevel, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ProviderStreamEvent } from "@earendil-works/pi-coding-agent";
 import { isRecord, type PersistentState } from "../types.ts";
 import { anchorDigest, PersistentControls } from "./controls.ts";
+import { HostedReplayError, HostedTiming } from "./hosted-timing.ts";
 import { resolvePhysicalModel } from "./virtual-models.ts";
 
 type Route = "openai-responses" | "openai-codex-responses";
 type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry" | "thinkingLevel">;
+type RequestContext = ModelContext & Partial<Pick<ExtensionContext, "sessionManager" | "signal">>;
 type Body = Record<string, unknown> & { input: unknown[]; reasoning?: Record<string, unknown>; tools?: unknown[] };
 type Mode = "disabled" | "experimental" | "off";
 
@@ -172,7 +174,10 @@ function directRequest(body: Body, mode: Mode): Body {
   const { effort: _effort, ...rest } = clean.reasoning ?? {};
   if (mode === "experimental") {
     const reasoning = { ...rest, experimental: { persistent: { deadline: "24h" } } };
-    return { ...clean, reasoning, tools: [...(clean.tools ?? []), { type: "clock" }] };
+    const include = Array.isArray(clean.include) ? clean.include : [];
+    const encrypted = "reasoning.encrypted_content";
+    return { ...clean, reasoning, include: include.includes(encrypted) ? include : [...include, encrypted],
+      tools: [...(clean.tools ?? []), { type: "clock" }] };
   }
   return withEffort({ ...clean, reasoning: rest }, "disabled");
 }
@@ -185,8 +190,43 @@ export class WireAdapter {
   userTurnSeq = 0;
   private requestSeq = 0;
   private windowRoute?: string;
+  private hosted?: { key: string; signal: AbortSignal | undefined; timing: HostedTiming };
+
+  resetHosted(): void { this.hosted = undefined; }
+
+  private hostedKey(ctx: RequestContext, model: Model<Route>): string {
+    return JSON.stringify([ctx.sessionManager?.getSessionId(), model.provider, model.api, model.id, model.baseUrl]);
+  }
+
+  usesHosted(ctx: ModelContext, persistent: PersistentState): boolean {
+    const route = persistent.enabled ? resolveRoute(ctx, this.allOpenAI) : undefined;
+    return !!route && effectiveMode(persistent, route) === "experimental";
+  }
+
+  private activeHosted(ctx: RequestContext, persistent: PersistentState, source: {
+    provider: string; api: string; model: string;
+  }): HostedTiming | undefined {
+    const hosted = this.hosted;
+    if (!hosted || hosted.signal !== ctx.signal || ctx.signal?.aborted) return;
+    const route = resolveRoute(ctx, this.allOpenAI);
+    if (!route || effectiveMode(persistent, route) !== "experimental") return;
+    const { model } = route;
+    if (source.provider !== model.provider || source.api !== model.api || source.model !== model.id ||
+      this.hostedKey(ctx, model) !== hosted.key) return;
+    return hosted.timing;
+  }
+
+  observe(event: ProviderStreamEvent, ctx: RequestContext, persistent: PersistentState): void {
+    this.activeHosted(ctx, persistent, event)?.observe(event.data);
+  }
+
+  finishHosted(message: { provider: string; api: string; model: string; responseId?: string; stopReason: string },
+    ctx: RequestContext, persistent: PersistentState): boolean {
+    return this.activeHosted(ctx, persistent, message)?.finish(message.responseId, message.stopReason) ?? true;
+  }
 
   reset(): void {
+    this.resetHosted();
     this.controls.reset();
     this.ledger = new EffortLedger();
     this.windowRoute = undefined;
@@ -195,6 +235,7 @@ export class WireAdapter {
 
   response(status: number): void {
     if (this.lastRequestMeta) this.lastRequestMeta.httpStatus = status;
+    this.hosted?.timing.response(status);
   }
 
   private transform(input: Body, options: { route: RouteInfo; mode: Mode; level: ModelContext["thinkingLevel"] }): Body {
@@ -214,32 +255,58 @@ export class WireAdapter {
     return !this.controls.activeWindow && this.ledger.baseline === null;
   }
 
-  private routeFor(payload: Body, ctx: ModelContext): RouteInfo | undefined {
-    const route = resolveRoute(ctx, this.allOpenAI);
-    if (!route || (payload.model && payload.model !== route.model.id)) return undefined;
-    const { model, isOAuth } = route;
+  private selectRoute({ model, isOAuth }: RouteInfo): void {
     const key = `${model.provider}/${model.id}/${model.api}/${isOAuth}`;
     if (this.windowRoute !== key) this.reset();
     this.windowRoute = key;
-    return route;
   }
 
-  prepare(payload: unknown, ctx: ModelContext, persistent: PersistentState, now = Date.now()): Body | undefined {
+  prepare(payload: unknown, ctx: RequestContext, persistent: PersistentState, now = Date.now()): Body | undefined {
     this.requestSeq++;
     this.lastRequestMeta = null;
-    if (!persistent.enabled && this.untouched) return undefined;
-    if (!validBody(payload)) return undefined;
-    const route = this.routeFor(payload, ctx);
-    if (!route) return undefined;
+    if (!persistent.enabled && this.untouched) {
+      this.resetHosted();
+      return;
+    }
+    if (!validBody(payload)) {
+      this.resetHosted();
+      if (this.usesHosted(ctx, persistent)) throw new HostedReplayError("the provider payload has no replayable input");
+      return;
+    }
+    const route = resolveRoute(ctx, this.allOpenAI);
+    if (!route) {
+      this.resetHosted();
+      return;
+    }
     const { model, isOAuth } = route;
     const mode = effectiveMode(persistent, route);
+    if (mode !== "experimental") this.resetHosted();
+    if (mode === "experimental" && (payload.model !== model.id || payload.previous_response_id != null ||
+      payload.store === true || (payload.include != null && !Array.isArray(payload.include)))) {
+      this.resetHosted();
+      throw new HostedReplayError("the provider payload is not a matching stateless Responses request");
+    }
+    if (payload.model && payload.model !== model.id) return;
+    this.selectRoute(route);
     if (mode === "off" && this.untouched) return undefined;
+    const body = this.attachControls(this.transform(payload, { route, mode, level: ctx.thinkingLevel }), persistent, now);
+    if (!body) return;
+    if (mode === "experimental") {
+      const key = this.hostedKey(ctx, model);
+      const reset = this.hosted?.key !== key;
+      if (reset) this.hosted = { key, signal: ctx.signal, timing: new HostedTiming() };
+      const hosted = this.hosted!;
+      const hasRetainedHistory = reset && (ctx.sessionManager?.getBranch().some(entry => entry.type === "compaction" ||
+        (entry.type === "message" && entry.message.role === "assistant" &&
+          (entry.message.stopReason === "stop" || entry.message.stopReason === "toolUse"))) ?? false);
+      body.input = hosted.timing.prepare(body.input, now, hasRetainedHistory);
+      hosted.signal = ctx.signal;
+    }
     this.lastRequestMeta = {
       requestSeq: this.requestSeq, userTurnSeq: this.userTurnSeq, wireRoute: model.api, wireModeUsed: mode,
       isOAuth, provider: model.provider, modelId: model.id, httpStatus: null,
     };
-    const body = this.transform(payload, { route, mode, level: ctx.thinkingLevel });
-    return this.attachControls(body, persistent, now);
+    return body;
   }
 
   private attachControls(body: Body, persistent: PersistentState, now: number): Body | undefined {

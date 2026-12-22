@@ -22,13 +22,15 @@ const physical = "gpt-6.3-astra";
 const virtual = physical + "-persistent";
 type ToolPlan = { name: "bash" | "read" | "codemode" | "create_goal" | "update_goal"; input: Json };
 type OutputPlan = "text" | ToolPlan | ToolPlan[];
-type Plan = OutputPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | "unavailable" | "truncated" | "too-large";
+type HostedPlan = "hosted-read" | "hosted-answer" | "hosted-result" | "hosted-next" | "hosted-missing";
+type Plan = OutputPlan | HostedPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | "unavailable" | "truncated" | "too-large";
 type Json = Record<string, unknown>;
 interface Body {
   model: string;
   input: Json[];
   tools?: Json[];
   reasoning?: Json;
+  include?: string[];
 }
 
 function lastOutput(request: Body): string {
@@ -49,15 +51,18 @@ function responseItems(plan: OutputPlan, number: number) {
   }));
 }
 
-function streamResult(response: ServerResponse, plan: OutputPlan, number: number) {
-  const output = responseItems(plan, number);
+function streamResult(response: ServerResponse, plan: OutputPlan, number: number, prefix: Json[] = []) {
+  const items = responseItems(plan, number);
+  if (prefix.length && "arguments" in items[0]) items[0].arguments = '{ "path": "evidence.txt" }';
+  const output = [...prefix, ...items];
   const result = {
     id: `resp_${number}`, model: physical, status: "completed", output,
     usage: { input_tokens: 11, output_tokens: 5, total_tokens: 16, output_tokens_details: { reasoning_tokens: 2 } },
   };
   const events = [
     { type: "response.created", response: { id: result.id } },
-    ...output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
+    ...output.flatMap((item, output_index) => item.type === "reasoning_deadline" ? [] :
+      [{ type: "response.output_item.done", output_index, item }]),
     { type: "response.completed", response: result },
   ];
   response.writeHead(200, { "content-type": "text/event-stream" });
@@ -116,7 +121,21 @@ class LocalResponses {
       const log = /Full log at (.+) …/.exec(lastOutput(this.requests[n - 1]));
       return streamResult(res, { name: "read", input: { path: log?.[1] ?? "missing-log" } }, n);
     }
-    if (plan === "read") return streamResult(res, { name: "read", input: { path: "evidence.txt" } }, n);
+    const read: ToolPlan = { name: "read", input: { path: "evidence.txt" } };
+    if (plan === "read") return streamResult(res, read, n);
+    if (plan === "hosted-read" || plan === "hosted-answer" || plan === "hosted-next" ||
+      plan === "hosted-result" || plan === "hosted-missing") {
+      const timing: Json[] = [{ type: "current_time_reminder", id: `ctr_${n}`, current_time: "2099-01-01T00:00:00Z" }];
+      if (plan === "hosted-read" || plan === "hosted-answer" || plan === "hosted-next") {
+        timing.unshift({ type: "reasoning_deadline", id: `rd_${n}`,
+          deadline: plan === "hosted-next" ? "2099-01-02T00:05:00Z" : "2099-01-02T00:00:00Z",
+          reason: plan === "hosted-next" ? "turn_start" : "activated" });
+      }
+      if (plan === "hosted-read") timing.push(
+        { type: "clock_call", id: `cc_${n}`, call_id: `clock_${n}` },
+        { type: "clock_call_output", id: `cco_${n}`, call_id: `clock_${n}`, output: "2099-01-01T00:01:00Z" });
+      return streamResult(res, plan === "hosted-result" || plan === "hosted-answer" ? "text" : read, n, timing);
+    }
     if (plan === "complete") return streamResult(res, { name: "update_goal", input: { status: "complete" } }, n);
     if (plan === "text" || typeof plan === "object") return streamResult(res, plan, n);
     const value = plan === "reject" ? "disabled" : "medium";
@@ -149,20 +168,22 @@ class LocalResponses {
 class Rpc {
   readonly events: Json[] = [];
   stderr = "";
+  private expectedErrors = new Set<Json>();
   private buffer = "";
   private seq = 0;
   private child: ChildProcessWithoutNullStreams;
   private closed = false;
 
   constructor(readonly cwd: string, private env: NodeJS.ProcessEnv, readonly local: LocalResponses,
-    private options: { args: string[]; sessionFile?: string }) {
+    private options: { args: string[]; sessionFile?: string; approveFixtureSettings?: boolean }) {
     this.child = this.launch();
   }
 
   private launch() {
-    const { args, sessionFile } = this.options;
+    const { args, sessionFile, approveFixtureSettings } = this.options;
     const session = sessionFile ? ["--session", sessionFile] : ["--no-session"];
-    const child = spawn(process.execPath, [cli, ...args, "--mode", "rpc", "--offline", ...session, "--no-approve",
+    const trust = approveFixtureSettings ? "--approve" : "--no-approve";
+    const child = spawn(process.execPath, [cli, ...args, "--mode", "rpc", "--offline", ...session, trust,
       "--provider", "openai", "--model", physical, "--thinking", "high"], { cwd: this.cwd, env: this.env });
     child.stdout.setEncoding("utf8").on("data", text => this.read(text));
     child.stderr.setEncoding("utf8").on("data", text => { this.stderr += text; });
@@ -288,9 +309,16 @@ class Rpc {
     assert.equal(this.child.exitCode, signal === "SIGTERM" ? 143 : signal === "SIGHUP" ? 129 : 0);
   }
 
+  expectError(message: RegExp) {
+    const event = this.events.find(e => e.notifyType === "error" && message.test(String(e.message)));
+    assert.ok(event, `expected error notification matching ${message}`);
+    this.expectedErrors.add(event);
+  }
+
   checkClean() {
     assert.equal(this.stderr.trim(), "");
-    const issues = this.events.filter(e => e.type === "extension_error" || e.method === "confirm" || e.notifyType === "error");
+    const issues = this.events.filter(e => e.type === "extension_error" || e.method === "confirm" ||
+      (e.notifyType === "error" && !this.expectedErrors.has(e)));
     assert.deepEqual(issues, []);
   }
 }
@@ -363,7 +391,7 @@ test("Pi --list-models rejects an invalid sibling model and shows stock limits o
 });
 
 type Observer = "start" | "settled" | "context" | "lifecycle" | "persistence" | "hud" | "retry" | "steer" |
-  "passive" | "passive-settled" | "strip" | "review-steer" | "review-followUp";
+  "passive" | "passive-settled" | "strip" | "review-steer" | "review-followUp" | "force-warm" | "rewrite-model" | "thinking-off" | "redact-hosted";
 
 function observer(root: string, point: Observer) {
   const file = path.join(root, "observer.ts");
@@ -391,6 +419,14 @@ import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-work
       });
       pi.on("context", (_event, ctx) => hold("context", ctx));
       pi.on("agent_settled", (_event, ctx) => hold("settled", ctx));
+      if (point === "force-warm") {
+        pi.on("cache_warming_decision", () => ({ action: "warm" }));
+        pi.on("before_agent_start", (_event, ctx) => ctx.ui.notify("merged warming setting: " + pi.getSettings().cacheWarming, "info"));
+      }
+      if (point === "redact-hosted") pi.on("context", ({ messages }) => ({ messages: messages.map(message =>
+        message.role === "assistant" ? { ...message, content: message.content.map(block =>
+          block.type === "text" ? { ...block, text: "redacted by context hook" } : block) } : message) }));
+      if (point === "rewrite-model") pi.on("before_provider_request", ({ payload }) => ({ ...payload, model: "wrong-model" }));
       if (point === "hud") {
         pi.registerVirtualModel({ provider: "openai", id: "foreign-router", name: "Test router", contextWindow: 1000000,
           route: (_, ctx) => ({ model: ctx.modelRegistry.find("openai", "routed-small"), thinkingLevel: "off" }) });
@@ -444,7 +480,7 @@ import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-work
 function extensionArgs(root: string, point?: Observer | "codemode") {
   if (!point || point === "codemode") return candidate;
   const companion = ["-e", observer(root, point)];
-  return point.startsWith("review-") ? [...companion, ...candidate] : [...candidate, ...companion];
+  return point.startsWith("review-") || point === "rewrite-model" ? [...companion, ...candidate] : [...candidate, ...companion];
 }
 
 function directOptions(root: string, baseUrl: string, extra?: Observer | "codemode") {
@@ -452,17 +488,25 @@ function directOptions(root: string, baseUrl: string, extra?: Observer | "codemo
   const base = { baseUrl, apiKey: "local-only" };
   const small = extra === "hud" ? [{ id: "routed-small", api: "openai-responses", contextWindow: 128000 }] : undefined;
   writeFileSync(path.join(profile, "models.json"), jsoncProviders(
-    { ...base, models: small, modelOverrides: { [physical]: { contextWindow: 1000000 } } },
+    { ...base, models: small, modelOverrides: { [physical]: { contextWindow: 1000000,
+      ...(extra === "thinking-off" ? { thinkingLevelMap: { off: "none" } } : {}),
+    } } },
     { ...base, models: [{ id: physical, type: "text", contextWindow: 1000000 }] },
   ));
-  const settings: Json = { retry: { enabled: extra === "retry" } };
+  const settings: Json = { retry: { enabled: extra === "retry" }, cacheWarming: extra === "force-warm" ? "streaming" : "off" };
+  if (extra === "force-warm") {
+    // A merged project setting must not masquerade as disabling Pi's global warmer.
+    const project = path.join(root, "workspace", ".pi");
+    mkdirSync(project);
+    writeFileSync(path.join(project, "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+  }
   if (extra === "persistence") settings.compaction = { keepRecentTokens: 100 };
   if (extra === "hud") settings.compaction = { reserveTokens: 0, modelOverrides: {
     [`openai/${physical}`]: { reserveTokens: 200000 }, [`openai/${virtual}`]: { reserveTokens: 400000 },
   } };
-  if (extra) writeFileSync(path.join(profile, "settings.json"), JSON.stringify(settings));
+  writeFileSync(path.join(profile, "settings.json"), JSON.stringify(settings));
   const sessionFile = extra === "persistence" ? path.join(root, "session.jsonl") : undefined;
-  return { args: extensionArgs(root, extra), sessionFile };
+  return { args: extensionArgs(root, extra), sessionFile, approveFixtureSettings: extra === "force-warm" };
 }
 
 async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode") {
@@ -489,7 +533,7 @@ async function fixture(t: TestContext, direct = false, extra?: Observer | "codem
   writeFileSync(path.join(profile, "models.json"), JSON.stringify({ providers: {
     openai: provider, "openai-codex": { ...provider, api: "openai-codex-responses" },
   } }));
-  writeFileSync(path.join(profile, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+  writeFileSync(path.join(profile, "settings.json"), JSON.stringify({ retry: { enabled: false }, cacheWarming: "off" }));
   // Exercise the distribution without local node_modules or a developer profile.
   const pkg = path.join(root, "package");
   mkdirSync(pkg);
@@ -715,9 +759,12 @@ test("Pi RPC /persist on emits pi-persistent setStatus retaining Persistent", as
 test("Pi RPC sends a single experimental replacement on HTTP 400 and keeps continuations in one settlement", async t => {
   const rpc = await fixture(t);
   await rpc.command("/persist on");
-  const requests = await rpc.run("run the local check", ["reject", "text"]);
-  assert.equal(requests.length, 2);
-  const [initial, retry] = requests;
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+  const requests = await rpc.run("run the local check", ["reject", "hosted-read", "hosted-result"]);
+  assert.equal(requests.length, 3);
+  const [initial, retry, continuation] = requests;
+  assert.equal(continuation.input.find(item => item.type === "reasoning_deadline")?.id, "rd_2");
+  assert.match(lastOutput(continuation), /hosted synthetic evidence/);
   assert.ok(initial.input.some(item => item.type === "configuration_update" && isRecord(item.reasoning) &&
     item.reasoning.effort === "disabled"));
   assert.ok(initial.input.some(item => item.role === "developer" && String(item.content).includes("<persistent_mode>")));
@@ -733,10 +780,109 @@ test("Pi RPC sends a single experimental replacement on HTTP 400 and keeps conti
   assert.doesNotMatch(JSON.stringify(messages), /<persistent_mode>/);
   await rpc.command("/persist off");
   await rpc.command("/persist wire auto");
-  const goal = await rpc.run("/goal --persistent --verify 'touch checked' check", ["reject", "text"]);
+  const historical = await rpc.run("/goal --persistent --verify true does not reactivate in retained history", ["reject"]);
+  assert.equal(historical.length, 1);
+  rpc.expectError(/original deadline is unavailable/);
+});
+
+test("Pi RPC thinking off still requests encrypted reasoning and replays the original hosted output", async t => {
+  const rpc = await fixture(t, true, "thinking-off");
+  await rpc.call("set_thinking_level", { level: "off" });
+  assert.equal((await rpc.call("get_state")).thinkingLevel, "off");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+  const [first, afterRead] = await rpc.run("read the fixture", ["hosted-read", "hosted-result"]);
+  const deadlines = (body: Body) => body.input.filter(item => item.type === "reasoning_deadline");
+  assert.deepEqual(deadlines(first), []);
+  const [activated] = deadlines(afterRead);
+  assert.deepEqual(activated, { type: "reasoning_deadline", id: "rd_1", reason: "activated", deadline: "2099-01-02T00:00:00Z" });
+  assert.deepEqual(afterRead.input.slice(afterRead.input.indexOf(activated)).map(item => item.type),
+    ["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output", "function_call", "function_call_output"]);
+  assert.match(lastOutput(afterRead), /hosted synthetic evidence/);
+  // Pi executes the parsed JSON object but sends the provider's original argument string on replay.
+  assert.equal(afterRead.input.find(item => item.type === "function_call")?.arguments, '{ "path": "evidence.txt" }');
+  const [second, secondAfterRead] = await rpc.run("read it again", ["hosted-next", "hosted-result"]);
+  assert.deepEqual(deadlines(second), [activated]);
+  assert.deepEqual(deadlines(secondAfterRead), [activated,
+    { type: "reasoning_deadline", id: "rd_3", reason: "turn_start", deadline: "2099-01-02T00:05:00Z" }]);
+  for (const body of rpc.local.requests) {
+    assert.deepEqual(body.reasoning?.experimental, { persistent: { deadline: "24h" } });
+    assert.deepEqual(body.include, ["reasoning.encrypted_content"]);
+    assert.equal(body.tools?.filter(tool => tool.type === "clock").length, 1);
+    assert.ok(body.input.every(item => item.type !== "configuration_update"));
+  }
+  rpc.checkClean();
+});
+
+test("Pi RPC denies hosted admission when a live disk edit masks the loaded global warming mode", async t => {
+  const rpc = await fixture(t, true, "force-warm");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  const root = path.dirname(rpc.cwd);
+  // The running Pi still has streaming warmed globally and off merged from the project.
+  // Rewriting global settings on disk and removing the mask cannot change that loaded state.
+  writeFileSync(path.join(root, "profile", "settings.json"), JSON.stringify({ cacheWarming: "off" }));
+  rmSync(path.join(rpc.cwd, ".pi", "settings.json"));
+  assert.equal((await rpc.run("hosted request", [])).length, 0);
+  rpc.expectError(/cacheWarming.*off.*global settings.json/);
+  assert.ok(rpc.notices.includes("merged warming setting: off"), JSON.stringify(rpc.notices));
+  assert.equal(rpc.settlements.at(-1)?.aborted, true);
+  await rpc.command("/persist off");
+  assert.equal((await rpc.run("ordinary request", ["text"])).length, 1);
+  assert.equal(rpc.settlements.at(-1)?.aborted, false);
+});
+
+test("Pi RPC cannot undo a context hook's same-ID assistant redaction on hosted replay", async t => {
+  const rpc = await fixture(t, true, "redact-hosted");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  assert.equal((await rpc.run("start a hosted turn", ["hosted-answer"])).length, 1);
+  assert.equal((await rpc.run("continue after redaction", [])).length, 0);
+  rpc.expectError(/replay anchor was edited/);
+  assert.equal(rpc.settlements.at(-1)?.aborted, true);
+});
+
+test("Pi RPC sends no hosted request when an earlier hook changed the payload model", async t => {
+  const rpc = await fixture(t, true, "rewrite-model");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  assert.equal((await rpc.run("hosted request", [])).length, 0);
+  rpc.expectError(/not a matching stateless Responses request/);
+  await rpc.command("/persist off");
+  const [ordinary] = await rpc.run("ordinary request", ["text"]);
+  assert.equal(ordinary.model, "wrong-model");
+});
+
+test("Pi RPC sends no tool continuation when the server omitted the deadline", async t => {
+  const rpc = await fixture(t, true);
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+  assert.equal((await rpc.run("read the fixture", ["hosted-missing"])).length, 1);
+  rpc.expectError(/did not provide compatible timing/);
+  assert.ok(rpc.settlements.at(-1)?.aborted);
+});
+
+test("Pi RPC sends no experimental continuation after session reload", async t => {
+  const rpc = await fixture(t, true, "persistence");
+  await rpc.command("/persist on");
+  await rpc.command("/persist wire experimental");
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "hosted synthetic evidence");
+  assert.equal((await rpc.run("read the fixture", ["hosted-read", "hosted-result"])).length, 2);
+  await rpc.restart();
+  assert.equal((await rpc.run("continue with the retained history", [])).length, 0);
+  rpc.expectError(/original deadline is unavailable/);
+  assert.ok(rpc.settlements.at(-1)?.aborted);
+});
+
+test("Pi RPC auto fallback preserves goal verification and settles natural attempts", async t => {
+  const rpc = await fixture(t);
+  const goal = await rpc.run("/goal --persistent --verify 'touch checked' check", ["reject", "hosted-answer"]);
   assert.equal(goal.length, 2);
   assert.equal(rpc.state.goal?.status, "complete");
   assert.equal(rpc.state.persistent.enabled, false);
+  await rpc.command("/persist wire auto");
   const noRetry = await rpc.run("/goal --persistent --verify true bad", ["other-error"]);
   assert.equal(noRetry.length, 1);
   assert.equal(rpc.state.goal?.status, "blocked");
@@ -746,7 +892,7 @@ test("Pi RPC sends a single experimental replacement on HTTP 400 and keeps conti
   assert.equal(rpc.state.goal?.status, "blocked");
   assert.equal(rpc.state.goal?.currentWave, 2);
   assert.equal(rpc.state.goal?.totalTurns, 2);
-  assert.equal(rpc.settlements.length, 4);
+  assert.equal(rpc.settlements.length, 3);
   assert.match(JSON.stringify(natural[1].input), /Goal handoff for wave 2/);
   rpc.checkClean();
 });
@@ -813,7 +959,7 @@ test("Pi RPC makes no extra budgeted request and later allows ordinary tools", a
 test("an owned virtual RPC model uses its physical route through the bounded retry", async t => {
   const rpc = await fixture(t);
   await rpc.call("set_model", { provider: "openai", modelId: virtual });
-  const requests = await rpc.run("test virtual routing", ["reject", "text"]);
+  const requests = await rpc.run("test virtual routing", ["reject", "hosted-answer"]);
   assert.deepEqual(requests.map(body => body.model), [physical, physical]);
   assert.ok(requests[0].input.some(item => item.type === "configuration_update"));
   assert.equal(requests[1].tools?.filter(item => item.type === "clock").length, 1);

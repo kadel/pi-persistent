@@ -13,7 +13,7 @@ export interface LoopHost {
     "registerShortcut" | "registerTool" | "setModel"> & Partial<Pick<ExtensionAPI, "getSettings" | "registerVirtualModel">>;
   readonly state: Pick<SessionState, "cancelPending" | "clear" | "create" | "data" | "forceWaveNextTurn" |
     "goal" | "goalGeneration" | "persistent" | "resume" | "setPersistent" | "transition">;
-  readonly wire: Pick<WireAdapter, "allOpenAI" | "ledger">;
+  readonly wire: Pick<WireAdapter, "allOpenAI" | "ledger" | "resetHosted">;
   pendingCreate?: PendingCreate;
   waitForQuotaIdle?: () => Promise<void> | undefined;
   warnOverrideMismatch(ctx: ExtensionContext, model?: Model<Api>): boolean;

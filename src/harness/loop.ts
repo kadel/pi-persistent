@@ -11,10 +11,12 @@ import {
   type GoalState, type PersistedContractAnchor, type ToolActivityEntry,
 } from "../types.ts";
 import {
-  resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveCustomFooterEnabled, resolveEffectiveThresholds,
+  hostedCacheWarmingIsOff, resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveCustomFooterEnabled,
+  resolveEffectiveThresholds,
 } from "../state/pi-config.ts";
 import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
+import { HostedReplayError } from "../model-layer/hosted-timing.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
 import { isUnsupportedDisabledEffort400, resolveRoute, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
 import { maskToolResult } from "../masking/mask.ts";
@@ -409,6 +411,8 @@ export class GoalLoop implements LoopHost {
   private footerSuperseded = false;
   private footerContext: Ctx | null = null;
   private footerModel: Model<Api> | undefined = undefined;
+
+  private hostedStartupCwd?: string;
 
   constructor(readonly pi: ExtensionAPI) {}
 
@@ -1494,6 +1498,7 @@ export class GoalLoop implements LoopHost {
       if (typeof pi.registerVirtualModel === "function" && typeof ctx.modelRegistry?.find === "function") {
         syncVirtualModelsFromRegistry(pi, ctx.modelRegistry);
       }
+      this.hostedStartupCwd = hostedCacheWarmingIsOff(ctx.cwd, pi.getSettings?.(), true) ? ctx.cwd : undefined;
       this.restore(ctx, event.reason);
       this.terminal(ctx);
     });
@@ -1524,17 +1529,47 @@ export class GoalLoop implements LoopHost {
     pi.on("session_compact", (event, ctx) => this.compact(ctx, event.fromExtension));
     pi.on("context", (event, ctx) => this.context(event, ctx));
     pi.on("context_with_system", ({ messages }) => this.alignGuard(messages));
-    pi.on("message_end", ({ message }) => {
+    pi.on("message_end", ({ message }, ctx) => {
+      if (message.role === "assistant" &&
+        !this.wire.finishHosted(message, ctx, this.wirePersistent()) && message.stopReason === "stop") {
+        this.reportHostedError(ctx, new HostedReplayError("the response did not provide compatible timing and completed history"));
+      }
       if (message.role !== "custom" || !this.cancelledMessage(message)) return undefined;
       return { message: { ...message, content: "", display: false } };
     });
   }
 
-  private prepareRequest(payload: unknown, ctx: Ctx) {
-    this.activeTriggerKey = null;
+  private wirePersistent() {
     const { persistent, goal } = this.state;
     const inactive = persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id);
-    const modified = this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent);
+    return inactive ? { ...persistent, enabled: false, origin: null } : persistent;
+  }
+
+  private reportHostedError(ctx: Ctx, error: HostedReplayError): void {
+    // Print and JSON mode have no extension UI. Let Pi report the static diagnostic on stderr.
+    if (ctx.mode === "print" || ctx.mode === "json") throw error;
+    ctx.ui.notify(error.message, "error");
+  }
+
+  private prepareRequest(payload: unknown, ctx: Ctx) {
+    this.activeTriggerKey = null;
+    const { persistent } = this.state;
+    let modified;
+    try {
+      const wirePersistent = this.wirePersistent();
+      if (this.wire.usesHosted(ctx, wirePersistent) &&
+        (this.hostedStartupCwd !== ctx.cwd || !hostedCacheWarmingIsOff(ctx.cwd, this.pi.getSettings?.(), false))) {
+        this.wire.resetHosted();
+        throw new HostedReplayError('set "cacheWarming": "off" in Pi’s global settings.json, remove any project cacheWarming setting, and restart Pi');
+      }
+      modified = this.wire.prepare(payload, ctx, wirePersistent);
+    } catch (error) {
+      if (!(error instanceof HostedReplayError)) throw error;
+      // Pi reports hook exceptions but still sends the payload. Abort the request's signal instead.
+      ctx.abort();
+      this.reportHostedError(ctx, error);
+      return;
+    }
     const estimatedBytes = estimatePayloadBytes(modified ?? payload);
     this.lastPayloadBytes = estimatedBytes;
     if (persistent.enabled && !this.goalActiveForCurrentRun(this.state.goal) &&
@@ -1565,7 +1600,11 @@ export class GoalLoop implements LoopHost {
       this.cancel(ctx);
     });
     pi.on("turn_start", () => this.startTurn());
+    pi.on("cache_warming_decision", (_event, ctx) => {
+      return wire.usesHosted(ctx, this.wirePersistent()) ? { action: "stop" } : undefined;
+    });
     pi.on("before_provider_request", (event, ctx) => this.prepareRequest(event.payload, ctx));
+    pi.on("provider_stream_event", (event, ctx) => wire.observe(event, ctx, this.wirePersistent()));
     pi.on("after_provider_response", event => {
       this.lastStatus = event.status;
       wire.response(event.status);

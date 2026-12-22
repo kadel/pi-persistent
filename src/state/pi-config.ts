@@ -1,9 +1,9 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, getAgentDir, getPackageDir } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Compile } from "typebox/compile";
 import { isRecord, type GoalState } from "../types.ts";
@@ -47,6 +47,47 @@ function readConfigText(file: string): string | undefined {
     return bytes.toString("utf8", 0, stat.size).replace(/^\uFEFF/, "");
   } finally {
     closeSync(fd);
+  }
+}
+
+function statIfPresent(path: string) {
+  try { return lstatSync(path); } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function settingsRecord(path: string): Record<string, unknown> | undefined {
+  const text = readConfigText(path);
+  const parsed: unknown = text === undefined ? undefined : JSON.parse(text);
+  return isRecord(parsed) ? parsed : undefined;
+}
+
+// Pi 1.10 exposes merged settings, but its warmer uses the loaded global value.
+// Establish an unambiguous startup baseline. If settings (or the directory proving
+// project settings are absent) changed since process startup, require a restart.
+export function hostedCacheWarmingIsOff(cwd: string, effectiveSettings: unknown, startup: boolean): boolean {
+  if (!isRecord(effectiveSettings) || effectiveSettings.cacheWarming !== "off") return false;
+  try {
+    const globalPath = join(getAgentDir(), "settings.json");
+    const global = statIfPresent(globalPath);
+    if (!global?.isFile() || (startup && global.ctimeMs >= performance.timeOrigin) ||
+      settingsRecord(globalPath)?.cacheWarming !== "off") return false;
+    const projectDir = join(cwd, CONFIG_DIR_NAME);
+    const dir = statIfPresent(projectDir);
+    if (dir && !dir.isDirectory()) return false;
+    const projectPath = join(projectDir, "settings.json");
+    const project = statIfPresent(projectPath);
+    if (startup) {
+      const container = dir ?? statIfPresent(cwd);
+      if (!container || container.ctimeMs >= performance.timeOrigin ||
+        (project && project.ctimeMs >= performance.timeOrigin)) return false;
+    }
+    if (!project) return true;
+    const settings = project.isFile() && settingsRecord(projectPath);
+    return !!settings && !Object.hasOwn(settings, "cacheWarming");
+  } catch {
+    return false;
   }
 }
 

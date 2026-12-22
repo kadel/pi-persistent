@@ -94,10 +94,14 @@ Pi 1.10.0 exposes only `setFooter` without a getter or footer stack. A later-loa
 | --- | --- |
 | OpenAI Codex Responses | On compatible models, pin the first request effort and replay positional effort changes, including prior ordinary changes. Persistent effort is encoded as `disabled`. |
 | OpenAI Responses with ChatGPT sign-in | Set top-level `reasoning.effort` to `disabled`. Omit effort updates and the hosted clock. |
-| OpenAI Responses with an API key | Use positional updates when supported. In auto mode a correlated HTTP 400 rejecting `disabled` permits one replacement request with `reasoning.experimental.persistent.deadline` set to `24h` and one hosted clock. |
+| OpenAI Responses with an API key | Use positional updates when supported. In auto mode a correlated HTTP 400 rejecting `disabled` permits one experimental replacement in a fresh session. |
 | Other models and third-party virtual routers | Leave the outgoing payload alone by default. |
 
 Developer instructions are added at stable positions on the wire. A renewal or deactivation adds a new notice. The leading prompt and saved conversation stay free of these controls. Previously activated windows replay their history until reset. Idle sessions that never enabled the mode pass through unchanged.
+
+Experimental mode (explicit or auto fallback) uses the [hosted Responses protocol](https://developers.openai.com/api/docs/guides/persistent-reasoning) on compatible API-key endpoints, including custom base URLs. It requests a `24h` server window and one hosted clock. The extension requests encrypted reasoning even when Pi's thinking level is `off`. It keeps original server output items (including timing) in memory and replays them in order after matching them to Pi's retained history. A tool return reuses the same server cutoff without sending a `configuration_update`; a new user turn after a final answer can receive a new cutoff from the server. `/persist deadline` controls the local instructions, not this hosted cutoff.
+
+Start experimental mode in a **fresh session** and keep the history intact. Timing is not saved and cannot be reconstructed after reload, resume, a route change, or compaction. If the original timing or its replay anchors are missing, the response is incompatible, or a tool continuation is past the server deadline, the extension stops rather than sending an experimental continuation. Start a fresh session to use experimental mode again, or use `/persist off` to continue without it. Set `"cacheWarming": "off"` in Pi's **global** `settings.json`, remove any project-level `cacheWarming` setting, and restart Pi before using experimental mode. Pi 1.10 does not identify warming requests to extensions or expose its loaded global setting. The extension blocks experimental requests unless it can verify the startup configuration; editing files in a running Pi does not establish that warming is off.
 
 The wire value `disabled` is intentional. The 1.0 release recorded HTTP 200 responses and 97.0%–99.5% consecutive-turn prompt cache hits in authenticated Astra sessions. Those measurements are not a guarantee for a different session or release. The 1.1 tests check the exact serialized prefix with Pi's WebSocket comparator, not a hosted provider's cache-hit rate.
 
@@ -222,7 +226,7 @@ npm install --no-save --no-package-lock --include=dev \
   @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0 typebox@1.3.27
 npm run typecheck
 npm test
-node --test --experimental-test-coverage dist-test/test/{controls,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
+node --test --experimental-test-coverage dist-test/test/{controls,hosted-timing,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
 npm run check
 npm run test:mutants
 ```

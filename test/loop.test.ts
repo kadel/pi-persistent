@@ -1033,8 +1033,10 @@ test("standalone and goal 400 retry once through a null context edit with no dup
     assert.equal(snapshot(retry).persistent.fallbackWireMode, "experimental");
     assert.equal(h.loop.wire.ledger.baseline, null);
     assert.match(h.notices.at(-1)!, /Retrying once/);
-    assert.match(JSON.stringify(h.request()), /experimental.*24h/);
-    await h.turn(assistant("", rejection), { status: 400 });
+    // Model the replacement's transport response; hosted admission is tested in real Pi RPC.
+    const body = h.loop.wire.prepare({ model: model.id, input: [{ role: "user", content: "test" }] }, h.ctx, h.state.persistent);
+    assert.match(JSON.stringify(body), /experimental.*24h/);
+    await h.turn(assistant("", rejection), { status: 400, noRequest: true });
     const failed = await h.settle();
     assert.ok(!failed?.continue);
     if (linked) assert.equal(h.goal.status, "blocked");

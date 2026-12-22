@@ -278,6 +278,7 @@ export function registerCommands(loop: LoopHost): void {
     handler: bindGoalCommand(loop),
   });
   pi.on("model_select", (event, ctx) => {
+    loop.wire.resetHosted();
     loop.warnOverrideMismatch(ctx, event.model);
     if (!isOwnedVirtual(event.model)) {
       loop.refreshStatusBar(ctx, event.model);
